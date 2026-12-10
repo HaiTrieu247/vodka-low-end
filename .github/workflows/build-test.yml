@@ -1,0 +1,61 @@
+name: Build and test
+
+# Builds vodka.exe and the launcher on Windows and runs their unit tests, so a
+# change is checked without a local Windows build. The toolchain comes from
+# rust-toolchain.toml; dxc for apps/larp's shaders from the runner's Windows SDK.
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  vodka:
+    name: vodka.exe
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Test (streamed memory)
+        run: cargo test --locked -p larp-gpu --lib pager::
+      - name: Build
+        run: cargo build --locked -p larp --target x86_64-pc-windows-msvc
+
+  launcher:
+    name: vodka-launcher.exe
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: launcher/pnpm-lock.yaml
+      - name: Web UI (type check and build)
+        working-directory: launcher
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build
+      - name: Toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: launcher/src-tauri
+      - name: Test
+        working-directory: launcher/src-tauri
+        run: cargo test --locked
