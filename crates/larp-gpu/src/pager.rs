@@ -167,8 +167,9 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 }
 
 /// The target for scaling streaming categories. Use the explicit target when
-/// present. For an adapter under 10 GiB, otherwise use a third of the lesser
-/// of its dedicated memory and the current process budget, rounded to 64 KiB.
+/// present. For an adapter under 10 GiB, otherwise use a share of the lesser
+/// of its dedicated memory and the current process budget, rounded to 64 KiB:
+/// a third, and a quarter under [`QUARTER_UNDER`].
 fn auto_category_target(asked: u64, process_budget: u64, physical: u64) -> u64 {
     if asked != 0 {
         return asked;
@@ -176,13 +177,22 @@ fn auto_category_target(asked: u64, process_budget: u64, physical: u64) -> u64 {
     if physical == 0 || physical >= (10 << 30) {
         return 0;
     }
-    (process_budget.min(physical) / 3) & !0xFFFF
+    let share = if physical < QUARTER_UNDER { 4 } else { 3 };
+    (process_budget.min(physical) / share) & !0xFFFF
 }
+
+/// The adapter memory under which the streamed textures get a quarter of the
+/// budget rather than a third. On a 4 GB card (an RTX 3050 laptop, a budget
+/// of 3366 MB) a third is 1122 MB, and the card's use was seen at 3.5 to 3.7
+/// GB, past the budget, with or without ray tracing and frame generation:
+/// the system then keeps part of the frame's memory in the PC's, which the
+/// card reads over the bus every frame.
+const QUARTER_UNDER: u64 = 7 << 30;
 
 /// The target the launch asked for (`larp run --stream-budget`) lowers
 /// the category budgets in its ratio to the console pool. Where the
 /// launch asked for none and the adapter's dedicated
-/// memory is under 10 GiB, a third of the smaller of that and the
+/// memory is under 10 GiB, a share of the smaller of that and the
 /// process's card budget is used instead ([`auto_category_target`]).
 ///
 /// The title's budgets are constants its graphics init sets by the console
@@ -1706,6 +1716,17 @@ mod tests {
         assert_eq!(auto_category_target(0, 16 << 30, 16 << 30), 0);
         assert_eq!(auto_category_target(0, 0, 0), 0);
         assert_eq!(auto_category_target(0, 8 << 30, 0), 0);
+    }
+
+    #[test]
+    fn auto_category_target_is_a_quarter_under_7_gib() {
+        const MIB: u64 = 1 << 20;
+        // An RTX 3050 4 GB laptop: 4 GB on the card, a budget of 3366 MB.
+        assert_eq!(auto_category_target(0, 3366 * MIB, 4 << 30), ((3366 * MIB) / 4) & !0xFFFF);
+        assert_eq!(auto_category_target(0, 6 << 30, 6 << 30), (6 << 30) / 4);
+        assert_eq!(auto_category_target(0, 7 << 30, 7 << 30), ((7 << 30) / 3) & !0xFFFF);
+        // The launch's own target still wins.
+        assert_eq!(auto_category_target(2000 * MIB, 3366 * MIB, 4 << 30), 2000 * MIB);
     }
 
     static TEST_SERIAL: Mutex<()> = Mutex::new(());

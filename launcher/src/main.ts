@@ -3074,6 +3074,28 @@ function handleLaunchInput(target: HTMLInputElement | HTMLSelectElement, key: ke
 }
 
 function applyBestPreset(): void {
+  // On cards of 6 GB or less frame generation halves the frame rate: upscale
+  // harder instead and leave it off (`pcsetup::recommended_preset`).
+  const preset = recommendedPreset()
+  if (preset?.frameGenerationOff) {
+    const mode = preset.rtOff ? 'performance' : 'balanced'
+    const upscaler = isNvidiaGpu() ? 'dlss' : 'fsr'
+    pendingSettingWrites.upscaler = upscaler
+    pendingSettingWrites.upscaler_mode = mode
+    pendingSettingWrites.frame_generation = 'off'
+    values.upscaler = upscaler
+    values.upscaler_mode = mode
+    values.frame_generation = 'off'
+    let label = `${upscaler.toUpperCase()} ${formatChoiceLabel(mode)} + Frame Generation Off`
+    if (upscaler === 'dlss') {
+      pendingSettingWrites.reflex = 'on'
+      values.reflex = 'on'
+      label += ' + Reflex'
+    }
+    void flushSettingWrites(`${label} (for ${Math.round((hardware?.vramBytes ?? 0) / 2 ** 30)} GB VRAM)`)
+    refreshSettingsViewPreservingFocus()
+    return
+  }
   const nvidia = isNvidiaGpu()
   if (nvidia) {
     config.launch.useMfgUnlocker = true
@@ -3186,13 +3208,22 @@ let setupResults: Record<string, string> = {}
 let saveSources: SaveSource[] | null = null
 let savesExtra: string | null = null
 
-/** Mirrors `pcsetup::recommended_preset` (Rust): console and texture detail by VRAM. */
-function recommendedPreset(): { console: string; texture: string } | null {
+type Preset = { console: string; texture: string; frameGenerationOff: boolean; rtOff: boolean }
+
+/** Mirrors `pcsetup::recommended_preset` (Rust): console, texture detail, frame generation and ray tracing by VRAM. */
+function recommendedPreset(): Preset | null {
   const gb = (hardware?.vramBytes ?? 0) / 2 ** 30
   if (gb <= 0) return null
-  if (gb < 7) return { console: 'series-s', texture: '2 levels down' }
-  if (gb < 11) return { console: 'series-s', texture: 'default' }
+  if (gb < 5) return { console: 'series-s', texture: '2 levels down', frameGenerationOff: true, rtOff: true }
+  if (gb < 7) return { console: 'series-s', texture: '2 levels down', frameGenerationOff: true, rtOff: false }
+  if (gb < 11) return { console: 'series-s', texture: 'default', frameGenerationOff: false, rtOff: false }
   return null
+}
+
+/** Whether the title setting `frame_generation` leaves frame generation off (its default is off). */
+function frameGenerationOff(): boolean {
+  const fg = settingValue('frame_generation').trim().toLowerCase()
+  return fg === '' || fg === 'default' || fg === 'off'
 }
 
 async function refreshSetup(): Promise<void> {
@@ -3205,6 +3236,7 @@ async function refreshSetup(): Promise<void> {
         config,
         console: config.launch.console,
         texture: settingValue('texture_detail'),
+        frameGeneration: settingValue('frame_generation'),
       }),
       config.paths.dataDir
         ? invoke<SaveSource[]>('find_saves', { dataDir: config.paths.dataDir, extra: savesExtra })
@@ -3241,10 +3273,20 @@ async function applySetupFix(id: string): Promise<boolean> {
           await saveConfig('Console: Series S')
         }
         dropNativeOnSeriesS()
+        if (preset.rtOff && config.launch.rt !== 'off') {
+          config.launch.rt = 'off'
+          await saveConfig('Ray Tracing: Off')
+        }
+        let titleChanged = false
         if (preset.texture !== 'default' && settingValue('texture_detail') !== preset.texture) {
           saveTitleSetting('texture_detail', preset.texture, 'Texture Detail')
-          await flushSettingWrites('Recommended settings')
+          titleChanged = true
         }
+        if (preset.frameGenerationOff && !frameGenerationOff()) {
+          saveTitleSetting('frame_generation', 'off', 'Frame Generation')
+          titleChanged = true
+        }
+        if (titleChanged) await flushSettingWrites('Recommended settings')
       }
       setupResults[id] = 'Recommended settings applied.'
     } else if (id === 'gpu') {

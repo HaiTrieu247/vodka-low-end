@@ -56,19 +56,48 @@ impl Check {
     }
 }
 
-/// Recommended console profile and texture detail for a card with
-/// `vram_gb` GB: Series S up to 10 GB, textures two levels down up to 6 GB
-/// (suggested, never forced: the Setup tab applies it on request).
-pub fn recommended_preset(vram_gb: f64) -> Option<(&'static str, &'static str)> {
+/// What [`recommended_preset`] suggests for a card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Preset {
+    pub console: &'static str,
+    pub texture: &'static str,
+    /// Frame generation off: on an RTX 3050 4 GB laptop DLSS frame
+    /// generation 2× took the title from 23 to 12-15 frames a second, the
+    /// processor waiting 50-68 ms a frame on the card.
+    pub frame_generation_off: bool,
+    /// Ray tracing off (`LARP_RT=off`): its structures take card memory a
+    /// 4 GB card does not have to spare.
+    pub rt_off: bool,
+}
+
+/// The recommended settings for a card with `vram_gb` GB: Series S up to
+/// 10 GB; textures two levels down and frame generation off up to 6 GB;
+/// ray tracing off under 5 GB as well (suggested, never forced: the Setup
+/// tab applies it on request).
+pub fn recommended_preset(vram_gb: f64) -> Option<Preset> {
+    let preset = |texture, frame_generation_off, rt_off| Preset {
+        console: "series-s",
+        texture,
+        frame_generation_off,
+        rt_off,
+    };
     if vram_gb <= 0.0 {
         None
+    } else if vram_gb < 5.0 {
+        Some(preset("2 levels down", true, true))
     } else if vram_gb < 7.0 {
-        Some(("series-s", "2 levels down"))
+        Some(preset("2 levels down", true, false))
     } else if vram_gb < 11.0 {
-        Some(("series-s", "default"))
+        Some(preset("default", false, false))
     } else {
         None
     }
+}
+
+/// Whether the title setting `frame_generation` (as the frontend reads it)
+/// leaves frame generation off; its default is off.
+fn frame_generation_off(value: &str) -> bool {
+    matches!(value.trim().to_ascii_lowercase().as_str(), "" | "default" | "off")
 }
 
 // ---------------------------------------------------------------------------
@@ -304,15 +333,24 @@ fn check_driver(facts: &Facts) -> Option<Check> {
     })
 }
 
-fn check_preset(facts: &Facts, console: &str, texture: &str) -> Option<Check> {
-    let (want_console, want_texture) = recommended_preset(facts.vram_gb)?;
+fn check_preset(facts: &Facts, console: &str, texture: &str, frame_generation: &str, rt: &str) -> Option<Check> {
+    let want = recommended_preset(facts.vram_gb)?;
     let title = "Settings for your VRAM";
-    let ok = console == want_console && (want_texture == "default" || texture == want_texture);
-    let wanted = if want_texture == "default" {
-        "Series S".to_owned()
-    } else {
-        "Series S and Texture Detail −2 levels (fixes textures staying black or blurry on 6 GB cards)".to_owned()
-    };
+    let ok = console == want.console
+        && (want.texture == "default" || texture == want.texture)
+        && (!want.frame_generation_off || frame_generation_off(frame_generation))
+        && (!want.rt_off || rt == "off");
+    let mut parts = vec!["Series S"];
+    if want.texture != "default" {
+        parts.push("Texture Detail −2 levels (fixes textures staying black or blurry on 6 GB cards)");
+    }
+    if want.frame_generation_off {
+        parts.push("Frame Generation Off (it cost a 4 GB card about half its frame rate)");
+    }
+    if want.rt_off {
+        parts.push("Ray Tracing Off (frees VRAM a 4 GB card needs)");
+    }
+    let wanted = parts.join(", ");
     Some(if ok {
         Check::new("preset", title, Status::Ok, format!("Matches the recommendation for {:.0} GB: {wanted}.", facts.vram_gb))
     } else {
@@ -478,13 +516,13 @@ fn check_memory(facts: &Facts, cache_dir: &Path) -> Check {
 }
 
 /// Every check, for the launcher's config and the settings it read.
-pub fn run_checks(config: &Config, root: &Path, console: &str, texture: &str) -> Vec<Check> {
+pub fn run_checks(config: &Config, root: &Path, console: &str, texture: &str, frame_generation: &str) -> Vec<Check> {
     let facts = facts();
     let procs = processes();
     let exe = &config.paths.larp_exe;
     let mut checks = vec![check_gpu(&facts)];
     checks.extend(check_driver(&facts));
-    checks.extend(check_preset(&facts, console, texture));
+    checks.extend(check_preset(&facts, console, texture, frame_generation, &config.launch.rt));
     checks.push(check_pagefile(&facts));
     checks.extend(check_nvprofile(&facts, exe, root));
     checks.extend(check_gpu_preference(&facts, exe));
@@ -664,11 +702,40 @@ mod tests {
 
     #[test]
     fn presets_follow_vram() {
-        assert_eq!(recommended_preset(5.9), Some(("series-s", "2 levels down")));
-        assert_eq!(recommended_preset(8.0), Some(("series-s", "default")));
-        assert_eq!(recommended_preset(10.0), Some(("series-s", "default")));
+        let series_s = |texture, frame_generation_off, rt_off| {
+            Some(Preset { console: "series-s", texture, frame_generation_off, rt_off })
+        };
+        assert_eq!(recommended_preset(3.9), series_s("2 levels down", true, true));
+        assert_eq!(recommended_preset(5.9), series_s("2 levels down", true, false));
+        assert_eq!(recommended_preset(8.0), series_s("default", false, false));
+        assert_eq!(recommended_preset(10.0), series_s("default", false, false));
         assert_eq!(recommended_preset(12.0), None);
         assert_eq!(recommended_preset(0.0), None);
+    }
+
+    #[test]
+    fn small_cards_are_asked_for_frame_generation_off() {
+        let facts = Facts { vram_gb: 5.9, ..Default::default() };
+        let status = |fg| check_preset(&facts, "series-s", "2 levels down", fg, "hardware").map(|c| c.status);
+        assert_eq!(status("2x"), Some(Status::Warn));
+        assert_eq!(status("4x"), Some(Status::Warn));
+        assert_eq!(status("off"), Some(Status::Ok));
+        assert_eq!(status("default"), Some(Status::Ok));
+    }
+
+    #[test]
+    fn four_gb_cards_are_asked_for_ray_tracing_off() {
+        let facts = Facts { vram_gb: 3.9, ..Default::default() };
+        let status = |rt| check_preset(&facts, "series-s", "2 levels down", "off", rt).map(|c| c.status);
+        assert_eq!(status("hardware"), Some(Status::Warn));
+        assert_eq!(status("off"), Some(Status::Ok));
+    }
+
+    #[test]
+    fn eight_gb_cards_keep_frame_generation_and_ray_tracing() {
+        let facts = Facts { vram_gb: 8.0, ..Default::default() };
+        let check = check_preset(&facts, "series-s", "full", "2x", "hardware").unwrap();
+        assert_eq!(check.status, Status::Ok);
     }
 
     #[test]
