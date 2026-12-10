@@ -29,7 +29,7 @@ jobs:
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - name: Test (streamed memory)
-        run: cargo test --locked -p larp-gpu --lib pager::
+        run: "cargo test --locked -p larp-gpu --lib pager::"
       - name: Build
         run: cargo build --locked -p larp --target x86_64-pc-windows-msvc
 
